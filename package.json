@@ -1,1 +1,15 @@
-
+{
+  "name": "render-hls-test-server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=18" },
+  "scripts": { "start": "node server.js" },
+  "dependencies": {
+    "express": "^4.19.2",
+    "ffmpeg-static": "^5.2.0",
+    "ffprobe-static": "^3.1.0",
+    "hls.js": "^1.5.17",
+    "multer": "^1.4.5-lts.1"
+  }
+}
