@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HLS Transcode Tester</title>
+<style>
+  :root {
+    --bg:#0f1115; --card:#181b22; --line:#2a2f3a; --text:#e8eaf0; --muted:#8b93a7;
+    --accent:#4f8cff; --ok:#3ecf8e; --err:#ff6b6b;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); }
+  main { max-width:820px; margin:0 auto; padding:20px 16px 60px; }
+  h1 { font-size:22px; margin:8px 0 4px; }
+  .sub { color:var(--muted); margin:0 0 20px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; margin-bottom:16px; }
+  label { display:block; font-size:13px; color:var(--muted); margin:12px 0 6px; }
+  label:first-child { margin-top:0; }
+  input[type=text], input[type=url], input[type=password] {
+    width:100%; padding:10px 12px; border-radius:8px; border:1px solid var(--line);
+    background:#0f1218; color:var(--text); font:inherit;
+  }
+  input[type=file] { width:100%; color:var(--muted); }
+  .or { text-align:center; color:var(--muted); margin:10px 0 0; font-size:13px; }
+  .check { display:flex; gap:8px; align-items:flex-start; margin-top:14px; color:var(--text); font-size:14px; }
+  .check small { color:var(--muted); display:block; }
+  button {
+    margin-top:16px; width:100%; padding:12px; border:0; border-radius:8px;
+    background:var(--accent); color:#fff; font:inherit; font-weight:600; cursor:pointer;
+  }
+  button:disabled { opacity:.5; cursor:default; }
+  .bar { height:10px; background:#0f1218; border-radius:99px; overflow:hidden; margin-top:10px; }
+  .bar > div { height:100%; width:0; background:var(--accent); transition:width .4s; }
+  .status { margin-top:8px; color:var(--muted); font-size:14px; }
+  .error { color:var(--err); }
+  video { width:100%; background:#000; border-radius:10px; aspect-ratio:16/9; }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-top:12px; }
+  select { padding:8px 10px; border-radius:8px; border:1px solid var(--line); background:#0f1218; color:var(--text); font:inherit; }
+  .pill { padding:4px 10px; border-radius:99px; background:#0f1218; border:1px solid var(--line); font-size:13px; }
+  .pill b { color:var(--ok); }
+  .links { margin-top:12px; font-size:13px; color:var(--muted); word-break:break-all; }
+  .links a { color:var(--accent); }
+  [hidden] { display:none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>HLS Transcode Tester</h1>
+  <p class="sub">Paste a video link or upload a file. It gets transcoded to 360p / 720p / 1080p and you can watch it and switch quality.</p>
+
+  <form id="form" class="card">
+    <label for="url">Direct video link (.mp4, .mov, .webm or .m3u8)</label>
+    <input id="url" type="url" placeholder="https://example.com/video.mp4">
+    <div class="or">— or —</div>
+    <label for="file">Upload a video file <span id="maxinfo"></span></label>
+    <input id="file" type="file" accept="video/*,.mkv,.mov,.avi,.webm">
+
+    <div class="check">
+      <input id="force" type="checkbox">
+      <div>Always make all 3 qualities
+        <small>Even if the source is smaller (upscales). Handy for testing quality switching, but uses more CPU and memory.</small>
+      </div>
+    </div>
+
+    <div id="pwbox" hidden>
+      <label for="pw">Password</label>
+      <input id="pw" type="password" autocomplete="current-password">
+    </div>
+
+    <button id="go" type="submit">Transcode</button>
+
+    <div id="progress" hidden>
+      <div class="bar"><div id="fill"></div></div>
+      <div id="status" class="status"></div>
+    </div>
+  </form>
+
+  <section id="player" class="card" hidden>
+    <video id="video" controls playsinline></video>
+    <div class="row">
+      <label for="quality" style="margin:0">Quality</label>
+      <select id="quality"></select>
+      <span class="pill">Playing: <b id="now">–</b></span>
+      <span class="pill" id="src"></span>
+    </div>
+    <div id="note" class="status" hidden></div>
+    <div class="links" id="links"></div>
+  </section>
+</main>
+
+<script src="/vendor/hls.min.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+let hls = null;
+let config = { passwordRequired: false };
+
+fetch("/api/config").then((r) => r.json()).then((c) => {
+  config = c;
+  $("pwbox").hidden = !c.passwordRequired;
+  $("maxinfo").textContent = `(max ${c.maxUploadMb} MB)`;
+  const saved = sessionStorage.getItem("pw");
+  if (saved) $("pw").value = saved;
+});
+
+$("form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const url = $("url").value.trim();
+  const file = $("file").files[0];
+  if (!url && !file) return showStatus("Paste a link or choose a file first.", true);
+
+  const fd = new FormData();
+  if (file) fd.append("file", file); else fd.append("url", url);
+  fd.append("force", $("force").checked ? "true" : "false");
+
+  const headers = {};
+  if (config.passwordRequired) {
+    headers["x-password"] = $("pw").value;
+    sessionStorage.setItem("pw", $("pw").value);
+  }
+
+  $("go").disabled = true;
+  $("player").hidden = true;
+  $("progress").hidden = false;
+  setProgress(0);
+  showStatus(file ? "Uploading file…" : "Sending request…");
+
+  try {
+    const job = await uploadWithProgress("/api/jobs", fd, headers, file);
+    location.hash = job.id;
+    poll(job.id);
+  } catch (err) {
+    showStatus(err.message, true);
+    $("go").disabled = false;
+  }
+});
+
+function uploadWithProgress(url, fd, headers, hasFile) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", url);
+    for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v);
+    if (hasFile) {
+      xhr.upload.onprogress = (ev) => {
+        if (ev.lengthComputable) {
+          setProgress((ev.loaded / ev.total) * 0.05);
+          showStatus(`Uploading file… ${Math.round((ev.loaded / ev.total) * 100)}%`);
+        }
+      };
+    }
+    xhr.onload = () => {
+      let body = {};
+      try { body = JSON.parse(xhr.responseText); } catch {}
+      xhr.status >= 200 && xhr.status < 300 ? resolve(body) : reject(new Error(body.error || `Server error ${xhr.status}`));
+    };
+    xhr.onerror = () => reject(new Error("Network error. Is the server awake?"));
+    xhr.send(fd);
+  });
+}
+
+async function poll(id) {
+  $("progress").hidden = false;
+  $("go").disabled = true;
+  while (true) {
+    let job;
+    try {
+      const r = await fetch(`/api/jobs/${id}`);
+      job = await r.json();
+      if (!r.ok) throw new Error(job.error);
+    } catch (err) {
+      showStatus(err.message, true);
+      $("go").disabled = false;
+      return;
+    }
+    setProgress(job.progress || 0);
+    if (job.status === "error") {
+      showStatus(job.error || "Failed", true);
+      $("go").disabled = false;
+      return;
+    }
+    if (job.status === "done") {
+      showStatus("Done. Transcoded: " + job.qualities.join(", "));
+      $("go").disabled = false;
+      play(job);
+      return;
+    }
+    showStatus(`${job.message} ${Math.round((job.progress || 0) * 100)}%`);
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+}
+
+function setProgress(p) { $("fill").style.width = Math.round(p * 100) + "%"; }
+function showStatus(msg, isErr) {
+  $("progress").hidden = false;
+  const s = $("status");
+  s.textContent = msg;
+  s.className = "status" + (isErr ? " error" : "");
+}
+
+function play(job) {
+  $("player").hidden = false;
+  const video = $("video");
+  const sel = $("quality");
+  const src = job.playUrl;
+  sel.innerHTML = "";
+  $("now").textContent = "–";
+  $("src").textContent = job.sourceHeight ? `Source: ${job.sourceHeight}p` : "";
+
+  const links = $("links");
+  links.textContent = "";
+  const add = (label, href) => {
+    const d = document.createElement("div");
+    d.append(label + ": ");
+    const a = document.createElement("a");
+    a.href = href; a.textContent = new URL(href, location.href).href; a.target = "_blank";
+    d.append(a);
+    links.append(d);
+  };
+  add("Local HLS playlist", src);
+
+  if (hls) { hls.destroy(); hls = null; }
+
+  if (window.Hls && Hls.isSupported()) {
+    hls = new Hls({ capLevelToPlayerSize: false });
+    hls.loadSource(src);
+    hls.attachMedia(video);
+
+    hls.on(Hls.Events.MANIFEST_PARSED, () => {
+      sel.innerHTML = "";
+      sel.add(new Option("Auto", "-1"));
+      hls.levels.forEach((lvl, i) => {
+        sel.add(new Option(`${lvl.height}p (${(lvl.bitrate / 1e6).toFixed(1)} Mbps)`, String(i)));
+      });
+      sel.value = "-1";
+    });
+    hls.on(Hls.Events.LEVEL_SWITCHED, (_e, d) => {
+      const l = hls.levels[d.level];
+      if (l) $("now").textContent = `${l.height}p`;
+    });
+    hls.on(Hls.Events.ERROR, (_e, d) => {
+      if (d.fatal) showNote("Playback error: " + d.details);
+    });
+    sel.onchange = () => { hls.currentLevel = parseInt(sel.value, 10); };
+    sel.disabled = false;
+    showNote("");
+  } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
+    video.src = src;
+    sel.add(new Option("Auto (native player)", "-1"));
+    sel.disabled = true;
+    showNote("This browser plays HLS natively and picks the quality itself. Use Chrome or Firefox on a computer to choose a quality by hand.");
+  } else {
+    showNote("This browser cannot play HLS.");
+  }
+  video.play().catch(() => {});
+}
+
+function showNote(t) { $("note").hidden = !t; $("note").textContent = t; }
+
+if (location.hash.length > 1) poll(location.hash.slice(1));
+</script>
+</body>
+</html>
